@@ -10,21 +10,21 @@ const rootDir = join(__dirname, '..')
 
 const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'))
 
-test('Cohort & Peer Dependencies: adheres to DSH 0.2.0-rc.2 corridor', () => {
+test('Cohort & Peer Dependencies: adheres to DSH 0.2.1-rc.5 corridor', () => {
   assert.equal(pkg.version, '0.1.0', 'Plugin self version must remain 0.1.0 without self-bump')
-  assert.equal(pkg.devDependencies['@deepseek-ai/cordis'], '4.0.4', 'cordis devDependency must match 4.0.4')
-  assert.equal(pkg.peerDependencies['@deepseek-ai/cordis'], '^4.0.4', 'cordis peerDependency must match ^4.0.4')
+  assert.equal(pkg.devDependencies['@deepseek-ai/cordis'], '4.0.5', 'cordis devDependency must match 4.0.5')
+  assert.equal(pkg.peerDependencies['@deepseek-ai/cordis'], '^4.0.5', 'cordis peerDependency must match ^4.0.5')
 
   const dshDevKeys = Object.keys(pkg.devDependencies).filter(k => k.startsWith('@deepseek-ai/dsh-'))
   assert.ok(dshDevKeys.length >= 6, 'Should declare all required @deepseek-ai/dsh-* devDependencies')
   for (const key of dshDevKeys) {
-    assert.equal(pkg.devDependencies[key], '0.2.0-rc.2', `devDependency ${key} must match exact 0.2.0-rc.2`)
+    assert.equal(pkg.devDependencies[key], '0.2.1-rc.5', `devDependency ${key} must match exact 0.2.1-rc.5`)
   }
 
   const dshPeerKeys = Object.keys(pkg.peerDependencies).filter(k => k.startsWith('@deepseek-ai/dsh-'))
   assert.ok(dshPeerKeys.length >= 6, 'Should declare all required @deepseek-ai/dsh-* peerDependencies')
   for (const key of dshPeerKeys) {
-    assert.equal(pkg.peerDependencies[key], '^0.2.0-rc.2', `peerDependency ${key} must match ^0.2.0-rc.2`)
+    assert.equal(pkg.peerDependencies[key], '^0.2.1-rc.5', `peerDependency ${key} must match ^0.2.1-rc.5`)
   }
 })
 

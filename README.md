@@ -25,7 +25,7 @@ pnpm run test
 
 ## 兼容性与验证状态
 
-- **目标宿主版本**：DeepSeek Harness `0.2.0-rc.2`（`peerDependencies`: `^0.2.0-rc.2`）
+- **目标宿主版本**：DeepSeek Harness `0.2.1-rc.5`（`peerDependencies`: `^0.2.1-rc.5`）
 - **验证状态**：
   - **静态验证 (Static Verified)**：`pnpm run build`、`pnpm run typecheck`、`pnpm run test`（涵盖 cohort/peer 声明、主会话多源解析契约、SidebarRight 真实方法与 fallback 容错、打包工厂 runtime 烟测）均已通过。
   - **浏览器环境 (Browser)**：未在活跃 Web 浏览器 GUI 环境实机渲染验证（subagent 隔离环境无 GUI 挂载授权）。
