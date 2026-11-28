@@ -2,6 +2,8 @@ import React from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { BlankSessionExpandButton } from './BlankSessionExpandButton.tsx'
 import { FaviconRunningManager } from './favicon-running.ts'
+import { TaskNotificationManager } from './task-notifications.ts'
+import { NotificationPermissionButton } from './NotificationPermissionButton.tsx'
 
 export const inject = ['slots', 'sessions', 'uiSession', 'sidebarRight', 'locale']
 
@@ -18,6 +20,16 @@ export function apply(ctx: Context): void {
     )
   )
 
+  ctx.slots.inject('plugins.bundle.config', () =>
+    ctx.slots.register(
+      { name: 'plugins.bundle.config', key: 'dsh-icon', id: 'dsh-icon:notification-permission' },
+      () => React.createElement(NotificationPermissionButton)
+    )
+  )
+
+  const notificationManager = new TaskNotificationManager(ctx)
+  notificationManager.start()
+
   // Feature 2: Browser tab icon indicates running state
   const faviconManager = new FaviconRunningManager(ctx)
   faviconManager.start()
@@ -25,6 +37,7 @@ export function apply(ctx: Context): void {
   ctx.effect(() => {
     return () => {
       faviconManager.dispose()
+      notificationManager.dispose()
     }
   }, 'dsh-icon: favicon running lifecycle')
 }

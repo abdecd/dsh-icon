@@ -320,7 +320,8 @@ test('Built Client Factory Smoke: registers properly with loader and applies cle
     },
   })
   exported.apply(strictCtx)
-  assert.equal(injectedSlots.length, 1, 'Should register 1 slot inject')
+  assert.equal(injectedSlots.length, 2, 'Should register sidebar and notification slots')
+  assert.equal(injectedSlots[1].name, 'plugins.bundle.config')
   assert.equal(injectedSlots[0].name, 'shell.overlay')
   assert.equal(effects.length, 1, 'Should register 1 effect lifecycle')
 })

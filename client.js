@@ -586,6 +586,280 @@ window.__ModuleLoader__.load({
 			}
 		};
 		//#endregion
+		//#region src/client/notification-settings.ts
+		/** Settings are local to this browser; absent values default to enabled. */
+		const ENABLED_KEY = "dsh-icon:notification-enabled";
+		const PREVIEW_KEY = "dsh-icon:notification-preview";
+		function readNotificationSetting(key) {
+			try {
+				return typeof localStorage === "undefined" || localStorage.getItem(key) !== "false";
+			} catch {
+				return true;
+			}
+		}
+		//#endregion
+		//#region src/client/task-notifications.ts
+		const FALLBACK_BODY = "一个会话的任务运行已结束。";
+		const PREVIEW_LIMIT = 120;
+		function cleanText(value) {
+			const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/gu, " ").trim();
+			const chars = Array.from(text);
+			return chars.length > PREVIEW_LIMIT ? chars.slice(0, 119).join("") + "…" : text;
+		}
+		/** Must be called directly from a user gesture; never prompts on startup. */
+		async function requestTaskNotificationPermission() {
+			if (typeof Notification === "undefined" || typeof Notification.requestPermission !== "function") return "unsupported";
+			try {
+				return await Notification.requestPermission();
+			} catch {
+				return Notification.permission;
+			}
+		}
+		var TaskNotificationManager = class {
+			previous = /* @__PURE__ */ new Map();
+			knownSubagents = /* @__PURE__ */ new Set();
+			unsubscribe;
+			active = false;
+			runs = /* @__PURE__ */ new Map();
+			inflight = /* @__PURE__ */ new Map();
+			pending = /* @__PURE__ */ new Set();
+			ctx;
+			constructor(ctx) {
+				this.ctx = ctx;
+			}
+			start() {
+				if (this.active) return;
+				const status = this.ctx.uiSession?.sessionStatus;
+				if (!status) return;
+				this.active = true;
+				this.capture(false);
+				this.unsubscribe = status.subscribe(() => this.capture(true));
+				this.capture(true);
+			}
+			dispose() {
+				this.active = false;
+				this.unsubscribe?.();
+				this.unsubscribe = void 0;
+				for (const cancel of this.pending) cancel();
+				this.pending.clear();
+				for (const id of this.inflight.keys()) this.cancelInflight(id);
+				this.runs.clear();
+				this.previous.clear();
+				this.knownSubagents.clear();
+			}
+			capture(notify) {
+				if (!this.active) return;
+				const snapshot = this.ctx.uiSession?.sessionStatus?.getSnapshot();
+				if (!snapshot) return;
+				const next = /* @__PURE__ */ new Map();
+				const nextSubagents = /* @__PURE__ */ new Set();
+				for (const [id, state] of snapshot) {
+					if (state?.running !== true && state?.running !== false) continue;
+					next.set(id, state.running);
+					const subagent = this.knownSubagents.has(id) || this.isSubagent(id);
+					if (subagent) nextSubagents.add(id);
+					if (state.running && this.previous.get(id) !== true) {
+						this.cancelInflight(id);
+						this.runs.set(id, {
+							end: this.latestEnd(id),
+							cancelled: false
+						});
+					}
+					if (notify && this.previous.get(id) === true && state.running === false && this.isBackground() && !subagent) {
+						const run = this.runs.get(id);
+						if (run) {
+							const pending = this.inflight.get(id) ?? /* @__PURE__ */ new Set();
+							pending.add(run);
+							this.inflight.set(id, pending);
+							this.send(id, run).finally(() => {
+								pending.delete(run);
+								if (!pending.size && this.inflight.get(id) === pending) this.inflight.delete(id);
+							});
+						}
+					}
+					if (!state.running) this.runs.delete(id);
+				}
+				for (const id of this.runs.keys()) if (!next.has(id)) this.runs.delete(id);
+				for (const id of this.inflight.keys()) if (!next.has(id)) this.cancelInflight(id);
+				this.previous = next;
+				this.knownSubagents = nextSubagents;
+			}
+			cancelInflight(id) {
+				const pending = this.inflight.get(id);
+				if (!pending) return;
+				this.inflight.delete(id);
+				for (const run of pending) {
+					run.cancelled = true;
+					run.cancelWait?.();
+				}
+			}
+			isSubagent(id) {
+				const sessionId = id;
+				try {
+					if (this.ctx.sessions?.list?.getSnapshot()?.byId?.[sessionId]?.origin === "subagent") return true;
+				} catch {}
+				try {
+					if (this.ctx.sessions?.subagentAddress?.(sessionId)) return true;
+				} catch {}
+				try {
+					if (this.ctx.sessions?.binding(sessionId)?.session?.getSnapshot()?.subagent != null) return true;
+				} catch {}
+				return false;
+			}
+			isBackground() {
+				return typeof document !== "undefined" && (document.visibilityState !== "visible" || typeof document.hasFocus === "function" && !document.hasFocus());
+			}
+			source(id) {
+				try {
+					return this.ctx.sessions?.binding(id)?.eventSource;
+				} catch {
+					return;
+				}
+			}
+			latestEnd(id) {
+				try {
+					const entries = this.source(id)?.getSnapshot().entries;
+					if (!Array.isArray(entries)) return void 0;
+					for (let i = entries.length - 1; i >= 0; i--) if (entries[i]?.type === "event" && entries[i].event?.type === "turn/end") return entries[i].event;
+				} catch {}
+			}
+			async awaitEnd(id, run) {
+				const source = this.source(id);
+				if (!source || typeof source.subscribe !== "function") return void 0;
+				return new Promise((resolve) => {
+					let done = false;
+					let unsubscribe;
+					let timer;
+					const finish = (event) => {
+						if (done) return;
+						done = true;
+						unsubscribe?.();
+						if (timer) clearTimeout(timer);
+						this.pending.delete(cancel);
+						if (run?.cancelWait === cancel) delete run.cancelWait;
+						resolve(event);
+					};
+					const cancel = () => finish();
+					const check = () => {
+						if (!this.active || run?.cancelled) return finish();
+						const end = this.latestEnd(id);
+						const previous = run?.end;
+						if (end && (typeof end.seq === "number" && typeof previous?.seq === "number" ? end.seq > previous.seq : previous === void 0)) finish(end);
+					};
+					this.pending.add(cancel);
+					if (run) run.cancelWait = cancel;
+					try {
+						unsubscribe = source.subscribe(check);
+					} catch {
+						finish();
+						return;
+					}
+					if (done) {
+						unsubscribe?.();
+						return;
+					}
+					timer = setTimeout(finish, 500);
+					check();
+				});
+			}
+			preview(id) {
+				try {
+					if (!readNotificationSetting("dsh-icon:notification-preview")) return FALLBACK_BODY;
+					const entries = this.ctx.sessions?.binding(id)?.eventSource.getSnapshot().entries;
+					if (!Array.isArray(entries)) return FALLBACK_BODY;
+					for (let i = entries.length - 1; i >= 0; i--) {
+						const entry = entries[i];
+						if (entry?.type !== "event") continue;
+						if (entry.event?.type === "turn/start" || entry.event?.type === "user/message") return FALLBACK_BODY;
+						if (entry.event?.type !== "assistant/message") continue;
+						const content = entry.event.data?.message?.content;
+						if (!Array.isArray(content)) return FALLBACK_BODY;
+						return cleanText(content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join(" ")) || FALLBACK_BODY;
+					}
+				} catch {}
+				return FALLBACK_BODY;
+			}
+			async send(id, run) {
+				if (!readNotificationSetting("dsh-icon:notification-enabled") || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+				const end = await this.awaitEnd(id, run);
+				if (!this.active || run?.cancelled || !readNotificationSetting("dsh-icon:notification-enabled")) return;
+				const reason = end?.data?.reason;
+				const cleanError = cleanText(reason?.kind === "error" && typeof reason.error?.message === "string" ? reason.error.message : "");
+				const title = reason?.kind === "error" ? "生成失败" : "任务运行已结束";
+				const options = { body: readNotificationSetting("dsh-icon:notification-preview") && cleanError ? cleanError : this.source(id)?.subscribe && !end ? FALLBACK_BODY : this.preview(id) };
+				try {
+					if (typeof navigator !== "undefined" && navigator.serviceWorker?.getRegistration) {
+						const registration = await navigator.serviceWorker.getRegistration();
+						if (!this.active || run?.cancelled || !readNotificationSetting("dsh-icon:notification-enabled")) return;
+						if (registration?.showNotification) {
+							await registration.showNotification(title, options);
+							return;
+						}
+					}
+				} catch {}
+				if (!this.active || run?.cancelled || !readNotificationSetting("dsh-icon:notification-enabled")) return;
+				try {
+					new Notification(title, options);
+				} catch {}
+			}
+		};
+		//#endregion
+		//#region src/client/NotificationPermissionButton.tsx
+		/** Notification permission is requested only in response to an explicit gesture. */
+		function NotificationPermissionButton() {
+			const [permission, setPermission] = (0, react.useState)(() => typeof Notification === "undefined" ? "unsupported" : Notification.permission);
+			const [enabled, setEnabled] = (0, react.useState)(() => readNotificationSetting(ENABLED_KEY));
+			const [preview, setPreview] = (0, react.useState)(() => readNotificationSetting(PREVIEW_KEY));
+			const [message, setMessage] = (0, react.useState)("");
+			const request = async () => {
+				const result = await requestTaskNotificationPermission();
+				setPermission(result);
+				if (result === "default") setMessage("未获得通知授权");
+			};
+			const changeSetting = (key, value, update) => {
+				try {
+					localStorage.setItem(key, String(value));
+					update(value);
+					setMessage("");
+				} catch {
+					setMessage("无法保存通知设置");
+				}
+			};
+			return /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("section", {
+				"aria-label": "通知设置",
+				style: { padding: "16px 0" },
+				children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("h3", { children: "通知设置" }), /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("div", { children: [
+					permission === "default" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: request,
+						children: "开启任务结束通知"
+					}),
+					permission === "denied" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", { children: "通知已被禁止，请在浏览器设置中开启。" }),
+					permission === "unsupported" && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("p", { children: "当前浏览器不支持通知。" }),
+					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+						style: { display: "block" },
+						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+							type: "checkbox",
+							checked: enabled,
+							onChange: (e) => changeSetting(ENABLED_KEY, e.target.checked, setEnabled)
+						}), "任务结束时发送通知"]
+					}),
+					/* @__PURE__ */ (0, react_jsx_runtime.jsxs)("label", {
+						style: { display: "block" },
+						children: [/* @__PURE__ */ (0, react_jsx_runtime.jsx)("input", {
+							type: "checkbox",
+							checked: preview,
+							onChange: (e) => changeSetting(PREVIEW_KEY, e.target.checked, setPreview)
+						}), "通知显示 AI 回复摘要（可能显示在锁屏）"]
+					}),
+					message && /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {
+						role: "status",
+						children: message
+					})
+				] })]
+			});
+		}
+		//#endregion
 		//#region src/client/index.ts
 		const inject = [
 			"slots",
@@ -600,11 +874,19 @@ window.__ModuleLoader__.load({
 				id: "dsh-icon:sidebar-expand-hero",
 				order: 50
 			}, () => react.default.createElement(BlankSessionExpandButton, { ctx })));
+			ctx.slots.inject("plugins.bundle.config", () => ctx.slots.register({
+				name: "plugins.bundle.config",
+				key: "dsh-icon",
+				id: "dsh-icon:notification-permission"
+			}, () => react.default.createElement(NotificationPermissionButton)));
+			const notificationManager = new TaskNotificationManager(ctx);
+			notificationManager.start();
 			const faviconManager = new FaviconRunningManager(ctx);
 			faviconManager.start();
 			ctx.effect(() => {
 				return () => {
 					faviconManager.dispose();
+					notificationManager.dispose();
 				};
 			}, "dsh-icon: favicon running lifecycle");
 		}
