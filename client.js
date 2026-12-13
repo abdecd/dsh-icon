@@ -865,6 +865,7 @@ window.__ModuleLoader__.load({
 			"slots",
 			"sessions",
 			"uiSession",
+			"uiSession.sessionStatus",
 			"sidebarRight",
 			"locale"
 		];

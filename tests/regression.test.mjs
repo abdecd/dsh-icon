@@ -10,21 +10,21 @@ const rootDir = join(__dirname, '..')
 
 const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'))
 
-test('Cohort & Peer Dependencies: adheres to DSH 0.2.1-rc.5 corridor', () => {
+test('Cohort & Peer Dependencies: adheres to DSH 0.3.0-rc.1 corridor', () => {
   assert.equal(pkg.version, '0.1.0', 'Plugin self version must remain 0.1.0 without self-bump')
-  assert.equal(pkg.devDependencies['@deepseek-ai/cordis'], '4.0.5', 'cordis devDependency must match 4.0.5')
-  assert.equal(pkg.peerDependencies['@deepseek-ai/cordis'], '^4.0.5', 'cordis peerDependency must match ^4.0.5')
+  assert.equal(pkg.devDependencies['@deepseek-ai/cordis'], '4.2.0', 'cordis devDependency must match 4.2.0')
+  assert.equal(pkg.peerDependencies['@deepseek-ai/cordis'], '^4.2.0', 'cordis peerDependency must match ^4.2.0')
 
   const dshDevKeys = Object.keys(pkg.devDependencies).filter(k => k.startsWith('@deepseek-ai/dsh-'))
   assert.ok(dshDevKeys.length >= 6, 'Should declare all required @deepseek-ai/dsh-* devDependencies')
   for (const key of dshDevKeys) {
-    assert.equal(pkg.devDependencies[key], '0.2.1-rc.5', `devDependency ${key} must match exact 0.2.1-rc.5`)
+    assert.equal(pkg.devDependencies[key], '0.3.0-rc.1', `devDependency ${key} must match exact 0.3.0-rc.1`)
   }
 
   const dshPeerKeys = Object.keys(pkg.peerDependencies).filter(k => k.startsWith('@deepseek-ai/dsh-'))
   assert.ok(dshPeerKeys.length >= 6, 'Should declare all required @deepseek-ai/dsh-* peerDependencies')
   for (const key of dshPeerKeys) {
-    assert.equal(pkg.peerDependencies[key], '^0.2.1-rc.5', `peerDependency ${key} must match ^0.2.1-rc.5`)
+    assert.equal(pkg.peerDependencies[key], '^0.3.0-rc.1', `peerDependency ${key} must match ^0.3.0-rc.1`)
   }
 })
 
@@ -286,7 +286,7 @@ test('Built Client Factory Smoke: registers properly with loader and applies cle
 
   const exported = factoryFn(customRequire)
   assert.ok(exported && typeof exported === 'object', 'Module must export an object')
-  assert.deepEqual([...exported.inject], ['slots', 'sessions', 'uiSession', 'sidebarRight', 'locale'], 'Declare every accessed Cordis service')
+  assert.deepEqual([...exported.inject], ['slots', 'sessions', 'uiSession', 'uiSession.sessionStatus', 'sidebarRight', 'locale'], 'Declare every accessed Cordis service')
   assert.equal(typeof exported.apply, 'function', 'Module must export apply function')
 
   // Smoke test apply(ctx)

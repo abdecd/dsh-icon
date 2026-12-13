@@ -5,7 +5,7 @@ import { FaviconRunningManager } from './favicon-running.ts'
 import { TaskNotificationManager } from './task-notifications.ts'
 import { NotificationPermissionButton } from './NotificationPermissionButton.tsx'
 
-export const inject = ['slots', 'sessions', 'uiSession', 'sidebarRight', 'locale']
+export const inject = ['slots', 'sessions', 'uiSession', 'uiSession.sessionStatus', 'sidebarRight', 'locale']
 
 export function apply(ctx: Context): void {
   // Feature 1: Top-right sidebar expand button on new blank sessions
