@@ -860,6 +860,372 @@ window.__ModuleLoader__.load({
 			});
 		}
 		//#endregion
+		//#region src/client/interrupted-continuation.ts
+		/**
+		* Client bridge for continuing a turn interrupted by the user.
+		*
+		* DSH's native composer derives its Continue action from the
+		* `conversationContinuation` projection and routes the empty queue prompt
+		* through `Session.prompt`. This module locally, per retained Session:
+		*  - merges `dshIconInterruptedContinuation` into the
+		*    `conversationContinuation` face while native continuation is absent, so
+		*    the native InputBar button changes from disabled Send to Continue;
+		*  - wraps the instance remote `session.prompt` entry so only an empty queue
+		*    prompt for an active plugin interruption reaches `/dsh-icon`
+		*    `continueInterrupted`; everything else delegates natively; and
+		*  - restores both patches when the binding ends or the plugin unloads.
+		*
+		* Native `conversationContinuation` always takes precedence, normal
+		* submissions never enter the wrapper, and no DOM is read or modified.
+		*/
+		const DSH_ICON_RPC_CHANNEL = "/dsh-icon";
+		const CONTINUE_INTERRUPTED_METHOD = "continueInterrupted";
+		/** Normalize an interruption projection value into a valid ending event seq. */
+		function interruptedEndingSeq(value) {
+			return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+		}
+		/** Native wire value is a continuation seq or its null/undefined absence. */
+		function isPresentContinuation(value) {
+			return value !== null && value !== void 0;
+		}
+		/**
+		* Mint a browser-safe RFC 9562 v4 request id. `crypto.randomUUID` is absent on
+		* plain-HTTP LAN pages, so the random-bytes path stays available everywhere.
+		*/
+		function createContinuationRequestId() {
+			const webCrypto = globalThis.crypto;
+			if (typeof webCrypto?.randomUUID === "function") return webCrypto.randomUUID();
+			if (typeof webCrypto?.getRandomValues === "function") {
+				const bytes = webCrypto.getRandomValues(/* @__PURE__ */ new Uint8Array(16));
+				bytes[6] = (bytes[6] ?? 0) & 15 | 64;
+				bytes[8] = (bytes[8] ?? 0) & 63 | 128;
+				const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+				return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+			}
+			return `dsh-icon-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+		}
+		/**
+		* Match the native `Session.prompt` remote payload that represents an empty
+		* queue continuation for this exact Session.
+		*/
+		function isEmptyQueuePromptForSession(payload, sessionId) {
+			if (!isObject(payload)) return false;
+			if (payload.sessionId !== sessionId) return false;
+			if (payload.mode !== "queue") return false;
+			return Array.isArray(payload.content) && payload.content.length === 0;
+		}
+		/**
+		* Merge the native failed-turn continuation face with the plugin interruption
+		* face. Native wins whenever it holds a value; the plugin value is returned
+		* only while native is absent. The merged face is identity-stable and stops
+		* exposing the plugin value once disposed.
+		*/
+		function createMergedFace(nativeFace, interruptedFace, isDisposed, listeners) {
+			return {
+				getSnapshot: () => {
+					const native = nativeFace.getSnapshot();
+					if (isPresentContinuation(native)) return native;
+					if (isDisposed()) return native;
+					const endingSeq = interruptedEndingSeq(interruptedFace.getSnapshot());
+					return endingSeq === null ? native : endingSeq;
+				},
+				subscribe: (listener) => {
+					listeners.add(listener);
+					const stopNative = nativeFace.subscribe(listener);
+					const stopInterrupted = interruptedFace.subscribe(listener);
+					let active = true;
+					return () => {
+						if (!active) return;
+						active = false;
+						listeners.delete(listener);
+						stopNative();
+						stopInterrupted();
+					};
+				}
+			};
+		}
+		function promptFailure(code, message, details) {
+			const error = new Error(message);
+			error.name = "RemoteError";
+			error.code = code;
+			error.details = details;
+			error.isDSHRemoteError = true;
+			return {
+				ok: false,
+				error
+			};
+		}
+		function errorMessageOf(value) {
+			if (value instanceof Error) return value.message;
+			if (isObject(value) && typeof value.message === "string") return value.message;
+		}
+		function errorCodeOf(value) {
+			if (isObject(value) && typeof value.code === "string" && value.code.length > 0) return value.code;
+		}
+		function linkAbort(signal, controller) {
+			if (signal === void 0) return () => {};
+			const abort = () => {
+				controller.abort(signal.reason);
+			};
+			if (signal.aborted) {
+				abort();
+				return () => {};
+			}
+			signal.addEventListener("abort", abort, { once: true });
+			return () => {
+				signal.removeEventListener("abort", abort);
+			};
+		}
+		function isObject(value) {
+			return typeof value === "object" && value !== null;
+		}
+		function isObservableFace(value) {
+			return isObject(value) && typeof value.getSnapshot === "function" && typeof value.subscribe === "function";
+		}
+		/**
+		* Locally wrap one retained DSH Session:
+		*  - replace `projections.faceOf('conversationContinuation')` with a stable
+		*    merged face; and
+		*  - replace the instance `remote` with a forwarding proxy whose
+		*    `session.prompt` routes only empty queue prompts for the plugin
+		*    interruption to `continueInterrupted`.
+		* @param options - session, RPC caller, and freshness check.
+		* @returns the live hook, or undefined when the session lacks the DSH shape.
+		*/
+		function installInterruptedContinuationHook(options) {
+			const { session, sessionId, call, isActive } = options;
+			const projections = session.projections;
+			if (projections === void 0 || typeof projections.faceOf !== "function") return void 0;
+			const remote = session.remote;
+			if (!isObject(remote)) return void 0;
+			const originalSessionRemote = remote.session;
+			if (!isObject(originalSessionRemote) || typeof originalSessionRemote.prompt !== "function") return void 0;
+			const originalFaceOf = projections.faceOf;
+			const nativeFace = originalFaceOf.call(projections, "conversationContinuation");
+			const interruptedFace = originalFaceOf.call(projections, "dshIconInterruptedContinuation");
+			if (!isObservableFace(nativeFace) || !isObservableFace(interruptedFace)) return void 0;
+			const createRequestId = options.createRequestId ?? createContinuationRequestId;
+			let disposed = false;
+			let activeAttempt;
+			const faceListeners = /* @__PURE__ */ new Set();
+			const mergedFace = createMergedFace(nativeFace, interruptedFace, () => disposed, faceListeners);
+			const delegatePrompt = (payload, signal) => originalSessionRemote.prompt(payload, signal);
+			const wrappedPrompt = async (payload, signal) => {
+				if (!isEmptyQueuePromptForSession(payload, sessionId)) return delegatePrompt(payload, signal);
+				if (isPresentContinuation(nativeFace.getSnapshot())) return delegatePrompt(payload, signal);
+				const endingSeq = interruptedEndingSeq(interruptedFace.getSnapshot());
+				if (disposed || endingSeq === null) return delegatePrompt(payload, signal);
+				if (isActive !== void 0 && !isActive()) return promptFailure("dsh-icon/continuation-stale", "The interrupted Session is no longer active.", { endingSeq });
+				if (activeAttempt !== void 0) return promptFailure("dsh-icon/continuation-busy", "An interrupted continuation is already in flight.", { endingSeq });
+				if (signal?.aborted) return promptFailure("gateway/cancelled", "Interrupted continuation was cancelled.", {});
+				const requestId = typeof payload.requestId === "string" && payload.requestId.length > 0 ? payload.requestId : createRequestId();
+				const request = Object.freeze({
+					sessionId,
+					requestId,
+					endingSeq
+				});
+				const controller = new AbortController();
+				const detachAbort = linkAbort(signal, controller);
+				const attempt = {
+					requestId,
+					endingSeq,
+					controller
+				};
+				activeAttempt = attempt;
+				try {
+					const result = await call(request, controller.signal);
+					if (disposed) return promptFailure("dsh-icon/continuation-stale", "The interrupted continuation was discarded because the plugin unloaded.", { endingSeq });
+					if (controller.signal.aborted) return signal?.aborted ? promptFailure("gateway/cancelled", "Interrupted continuation was cancelled.", {}) : promptFailure("dsh-icon/continuation-stale", "Interrupted continuation was discarded before settlement.", { endingSeq });
+					const accepted = result.ok && isObject(result.value) ? result.value.accepted : void 0;
+					if (accepted === true) {
+						const currentEnding = interruptedEndingSeq(interruptedFace.getSnapshot());
+						if (currentEnding !== null && currentEnding !== endingSeq) return promptFailure("dsh-icon/continuation-stale", "The interruption changed before the continuation settled.", { endingSeq });
+						return {
+							ok: true,
+							value: { accepted: true }
+						};
+					}
+					if (accepted === false) return promptFailure("dsh-icon/continuation-rejected", "The interrupted turn could not be continued.", { endingSeq });
+					if (!result.ok) return promptFailure(errorCodeOf(result.error) ?? "dsh-icon/continuation-failed", errorMessageOf(result.error) ?? "Interrupted continuation failed.", { endingSeq });
+					return promptFailure("dsh-icon/continuation-invalid-response", "The Host returned an invalid continuation result.", { endingSeq });
+				} catch (error) {
+					if (disposed) return promptFailure("dsh-icon/continuation-stale", "The interrupted continuation was discarded because the plugin unloaded.", { endingSeq });
+					if (signal?.aborted) return promptFailure("gateway/cancelled", "Interrupted continuation was cancelled.", {});
+					return promptFailure(errorCodeOf(error) ?? "dsh-icon/continuation-failed", errorMessageOf(error) ?? "Interrupted continuation failed.", { endingSeq });
+				} finally {
+					detachAbort();
+					if (activeAttempt === attempt) activeAttempt = void 0;
+				}
+			};
+			const wrappedSessionRemote = new Proxy(originalSessionRemote, { get(target, property, receiver) {
+				if (property === "prompt") return wrappedPrompt;
+				return Reflect.get(target, property, receiver);
+			} });
+			const wrappedRemote = new Proxy(remote, { get(target, property, receiver) {
+				if (property === "session") return wrappedSessionRemote;
+				return Reflect.get(target, property, receiver);
+			} });
+			const ownFaceOf = Object.getOwnPropertyDescriptor(projections, "faceOf");
+			const wrappedFaceOf = function(key) {
+				if (key === "conversationContinuation") return mergedFace;
+				return originalFaceOf.call(projections, key);
+			};
+			const ownRemote = Object.getOwnPropertyDescriptor(session, "remote");
+			try {
+				Object.defineProperty(projections, "faceOf", {
+					configurable: true,
+					enumerable: ownFaceOf?.enumerable ?? false,
+					writable: true,
+					value: wrappedFaceOf
+				});
+				Object.defineProperty(session, "remote", {
+					configurable: true,
+					enumerable: ownRemote?.enumerable ?? true,
+					writable: true,
+					value: wrappedRemote
+				});
+			} catch {
+				if (ownFaceOf !== void 0) Object.defineProperty(projections, "faceOf", ownFaceOf);
+				else delete projections.faceOf;
+				if (ownRemote !== void 0) Object.defineProperty(session, "remote", ownRemote);
+				else delete session.remote;
+				return;
+			}
+			const dispose = () => {
+				if (disposed) return;
+				disposed = true;
+				activeAttempt?.controller.abort();
+				activeAttempt = void 0;
+				if (projections.faceOf === wrappedFaceOf) {
+					if (ownFaceOf !== void 0) Object.defineProperty(projections, "faceOf", ownFaceOf);
+					else delete projections.faceOf;
+				}
+				if (session.remote === wrappedRemote) {
+					if (ownRemote !== void 0) Object.defineProperty(session, "remote", ownRemote);
+					else delete session.remote;
+				}
+				for (const listener of [...faceListeners]) try {
+					listener();
+				} catch {}
+			};
+			return {
+				mergedFace,
+				get disposed() {
+					return disposed;
+				},
+				dispose
+			};
+		}
+		/**
+		* Follow retained Session bindings and install one hook per Session object.
+		* The bridge reconciles on list/current changes and restores every hook on
+		* plugin teardown.
+		*/
+		var InterruptedContinuationBridge = class {
+			installed = /* @__PURE__ */ new Map();
+			stops = [];
+			disposed = false;
+			started = false;
+			options;
+			constructor(options) {
+				this.options = options;
+			}
+			/** Number of live Session hooks installed by this bridge. */
+			get size() {
+				return this.installed.size;
+			}
+			start() {
+				if (this.disposed || this.started) return;
+				this.started = true;
+				this.reconcile();
+				this.subscribe(this.options.sessions.list, () => {
+					this.reconcile();
+				});
+				const current = this.options.uiSession?.adapter?.current;
+				if (current !== void 0) this.subscribe(current, () => {
+					this.reconcile();
+				});
+			}
+			dispose() {
+				if (this.disposed) return;
+				this.disposed = true;
+				for (const stop of this.stops.splice(0)) try {
+					stop();
+				} catch {}
+				for (const record of this.installed.values()) record.hook.dispose();
+				this.installed.clear();
+			}
+			subscribe(source, listener) {
+				try {
+					const stop = source.subscribe(listener);
+					if (typeof stop === "function") this.stops.push(stop);
+				} catch {}
+			}
+			reconcile() {
+				if (this.disposed) return;
+				const ids = /* @__PURE__ */ new Set();
+				try {
+					const snapshot = this.options.sessions.list.getSnapshot();
+					for (const id of Object.keys(snapshot?.byId ?? {})) ids.add(id);
+				} catch {}
+				try {
+					const key = this.options.uiSession?.adapter?.current?.getSnapshot()?.key;
+					if (typeof key === "string" && key.length > 0) ids.add(key);
+				} catch {}
+				const live = /* @__PURE__ */ new Map();
+				for (const id of ids) {
+					let binding;
+					try {
+						binding = this.options.sessions.binding?.(id);
+					} catch {}
+					const session = binding?.session;
+					if (session === void 0 || session === null || typeof session !== "object") continue;
+					const sessionId = typeof binding?.sessionId === "string" && binding.sessionId.length > 0 ? binding.sessionId : id;
+					live.set(session, {
+						session,
+						sessionId
+					});
+				}
+				for (const [session, record] of [...this.installed]) {
+					if (live.has(session)) continue;
+					let stillBound = false;
+					try {
+						stillBound = this.options.sessions.binding?.(record.sessionId)?.session === session;
+					} catch {}
+					if (stillBound) {
+						live.set(session, {
+							session,
+							sessionId: record.sessionId
+						});
+						continue;
+					}
+					record.hook.dispose();
+					this.installed.delete(session);
+				}
+				for (const [session, { sessionId }] of live) {
+					if (this.installed.has(session)) continue;
+					const hook = installInterruptedContinuationHook({
+						session,
+						sessionId,
+						call: this.options.call,
+						...this.options.createRequestId === void 0 ? {} : { createRequestId: this.options.createRequestId },
+						isActive: () => {
+							if (this.disposed) return false;
+							try {
+								return this.options.sessions.binding?.(sessionId)?.session === session;
+							} catch {
+								return false;
+							}
+						}
+					});
+					if (hook !== void 0) this.installed.set(session, {
+						sessionId,
+						hook
+					});
+				}
+			}
+		};
+		//#endregion
 		//#region src/client/index.ts
 		const inject = [
 			"slots",
@@ -867,7 +1233,8 @@ window.__ModuleLoader__.load({
 			"uiSession",
 			"uiSession.sessionStatus",
 			"sidebarRight",
-			"locale"
+			"locale",
+			"connection"
 		];
 		function apply(ctx) {
 			ctx.slots.inject("shell.overlay", () => ctx.slots.register({
@@ -884,12 +1251,24 @@ window.__ModuleLoader__.load({
 			notificationManager.start();
 			const faviconManager = new FaviconRunningManager(ctx);
 			faviconManager.start();
+			const connection = ctx.connection ?? (typeof ctx.get === "function" ? ctx.get("connection") : void 0);
+			let continuationBridge;
+			if (connection !== void 0 && typeof connection.rpc?.call === "function" && ctx.sessions !== void 0 && typeof ctx.sessions.list?.getSnapshot === "function") {
+				const call = (payload, signal) => connection.rpc.call(DSH_ICON_RPC_CHANNEL, CONTINUE_INTERRUPTED_METHOD, payload, signal);
+				continuationBridge = new InterruptedContinuationBridge({
+					sessions: ctx.sessions,
+					...ctx.uiSession === void 0 ? {} : { uiSession: ctx.uiSession },
+					call
+				});
+				continuationBridge.start();
+			}
 			ctx.effect(() => {
 				return () => {
+					continuationBridge?.dispose();
 					faviconManager.dispose();
 					notificationManager.dispose();
 				};
-			}, "dsh-icon: favicon running lifecycle");
+			}, "dsh-icon: runtime feature lifecycle");
 		}
 		//#endregion
 		exports.apply = apply;

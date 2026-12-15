@@ -11,6 +11,10 @@ const rootDir = join(__dirname, '..')
 const pkg = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'))
 
 test('Cohort & Peer Dependencies: adheres to DSH 0.3.0-rc.1 corridor', () => {
+  assert.ok(
+    pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-connection'),
+    'Client module graph must include the Connection package for ctx.connection',
+  )
   assert.equal(pkg.version, '0.1.0', 'Plugin self version must remain 0.1.0 without self-bump')
   assert.equal(pkg.devDependencies['@deepseek-ai/cordis'], '4.2.0', 'cordis devDependency must match 4.2.0')
   assert.equal(pkg.peerDependencies['@deepseek-ai/cordis'], '^4.2.0', 'cordis peerDependency must match ^4.2.0')
@@ -286,13 +290,24 @@ test('Built Client Factory Smoke: registers properly with loader and applies cle
 
   const exported = factoryFn(customRequire)
   assert.ok(exported && typeof exported === 'object', 'Module must export an object')
-  assert.deepEqual([...exported.inject], ['slots', 'sessions', 'uiSession', 'uiSession.sessionStatus', 'sidebarRight', 'locale'], 'Declare every accessed Cordis service')
+  assert.deepEqual(
+    [...exported.inject],
+    ['slots', 'sessions', 'uiSession', 'uiSession.sessionStatus', 'sidebarRight', 'locale', 'connection'],
+    'Declare every accessed Cordis service',
+  )
   assert.equal(typeof exported.apply, 'function', 'Module must export apply function')
 
   // Smoke test apply(ctx)
   const injectedSlots = []
   const effects = []
+  const mockConnection = {
+    rpc: {
+      call: async () => ({ ok: true, value: { accepted: true } }),
+    },
+  }
   const mockCtx = {
+    connection: mockConnection,
+    get: name => name === 'connection' ? mockConnection : undefined,
     slots: {
       inject: (name, cb) => {
         injectedSlots.push({ name, cb })
