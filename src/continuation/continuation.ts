@@ -155,6 +155,15 @@ export function createContinuationHandler(deps: ContinuationHandlerDeps): Connec
       || agent.inbox.nextStep.some(message => message.source.kind === 'user' || message.source.kind === 'retry')
   }
 
+  /** Whether another in-flight continuation already owns a pending retry slot. */
+  function hasCompetingContinuation(agent: Agent, requestId: string): boolean {
+    for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+      const receipt = receiptOfMessage(message)
+      if (receipt?.kind === 'retry' && receipt.rpcId !== requestId) return true
+    }
+    return false
+  }
+
   function acceptWhileIdle(agent: Agent, request: ContinueInterruptedRequest, principal: Principal | undefined): boolean {
     // Everything in this callback is synchronous. `runMaintenance` has claimed
     // the Agent's idle phase, so no turn, maintenance task, or competing
@@ -165,15 +174,25 @@ export function createContinuationHandler(deps: ContinuationHandlerDeps): Connec
     if (receipt === 'retry') return true
     // The requestId was already used by a different (non-retry) prompt.
     if (receipt === 'other') return false
-    // Pending work already owns the next turn; do not enqueue a second.
-    if (hasPendingInput(agent)) return false
     // Stale or no longer interrupted: the projected ending must still match.
     const state = projection.stateOf(agent.session)
     if (!state.admitted || state.ending === null || state.ending !== request.endingSeq) return false
-    agent.followup(deps.createUserMessage({
+    // Another continuation's retry token still owns the inbox: reject the
+    // competing request until the driver claims it.
+    if (hasCompetingContinuation(agent, request.requestId)) return false
+    const retry = deps.createUserMessage({
       content: [],
       source: buildRetrySource(request.requestId, principal),
-    }))
+    })
+    if (hasPendingInput(agent)) {
+      // Pending work already owns the next turn. Steering the empty retry
+      // latches a wake inside maintenance and joins the same claimed batch as
+      // the pending input; a follow-up would queue an extra empty turn behind
+      // pending next-turn messages.
+      agent.steer(retry)
+    } else {
+      agent.followup(retry)
+    }
     return true
   }
 

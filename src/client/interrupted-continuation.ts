@@ -7,10 +7,13 @@
  *  - merges `dshIconInterruptedContinuation` into the
  *    `conversationContinuation` face while native continuation is absent, so
  *    the native InputBar button changes from disabled Send to Continue;
+ *  - hides pending inbox input and accepted steering echoes from the native
+ *    composer while that continuation is offered, because DSH assumes pending
+ *    input owns the next turn and otherwise suppresses its Continue action;
  *  - wraps the instance remote `session.prompt` entry so only an empty queue
  *    prompt for an active plugin interruption reaches `/dsh-icon`
  *    `continueInterrupted`; everything else delegates natively; and
- *  - restores both patches when the binding ends or the plugin unloads.
+ *  - restores every patch when the binding ends or the plugin unloads.
  *
  * Native `conversationContinuation` always takes precedence, normal
  * submissions never enter the wrapper, and no DOM is read or modified.
@@ -59,6 +62,7 @@ export interface ObservableFace<T = unknown> {
 export interface InterruptedContinuationSession {
   readonly projections?: { faceOf(key: string): ObservableFace }
   remote?: unknown
+  getSnapshot?: () => unknown
 }
 
 export interface InterruptedContinuationHookOptions {
@@ -114,6 +118,106 @@ export function createContinuationRequestId(): string {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
   }
   return `dsh-icon-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+}
+
+/**
+ * Whether one inbox row is pending human steering that blocks DSH's native
+ * Continue action.
+ */
+function isPendingHumanInboxRow(value: unknown): boolean {
+  return isObject(value) && isObject(value.source) && value.source.kind === 'user'
+}
+
+/**
+ * Hide pending human inbox rows from the native composer while a plugin
+ * continuation is offered. DSH's InputBar and retry entry both refuse to act
+ * while `next-step` holds a human steer or `next-turn` is non-empty, leaving a
+ * preserved steering message stranded after a manual stop. Non-blocking rows
+ * (for example runtime context) keep their wire shape and order.
+ * @param value - current `inbox` projection wire snapshot.
+ * @returns the same snapshot when nothing blocks continuation, otherwise a
+ * masked copy with an empty next-turn queue and no human next-step rows.
+ */
+export function maskPendingInboxSnapshot(value: unknown): unknown {
+  if (!isObject(value)) return value
+  const nextTurn = Array.isArray(value['next-turn']) ? value['next-turn'] : undefined
+  const nextStep = Array.isArray(value['next-step']) ? value['next-step'] : undefined
+  if (nextTurn === undefined && nextStep === undefined) return value
+  const hasQueuedTurn = nextTurn !== undefined && nextTurn.length > 0
+  const visibleNextStep = nextStep === undefined
+    ? undefined
+    : nextStep.filter(row => !isPendingHumanInboxRow(row))
+  const removedPendingSteer = nextStep !== undefined && visibleNextStep !== undefined
+    && visibleNextStep.length !== nextStep.length
+  if (!hasQueuedTurn && !removedPendingSteer) return value
+  return {
+    ...value,
+    ...(nextTurn === undefined ? {} : { 'next-turn': [] }),
+    ...(visibleNextStep === undefined ? {} : { 'next-step': visibleNextStep }),
+  }
+}
+
+/**
+ * Hide accepted local steering echoes from the Session snapshot while a plugin
+ * continuation is offered. DSH keeps these echoes until the queued message is
+ * admitted; with the host turn aborted and the message still pending, the
+ * native composer would otherwise keep Continue suppressed.
+ * @param value - current Session snapshot.
+ * @returns a snapshot with an empty `pendingSubmissions` list when needed.
+ */
+export function maskPendingSubmissionsSnapshot(value: unknown): unknown {
+  if (!isObject(value)) return value
+  const pending = value.pendingSubmissions
+  if (!Array.isArray(pending) || pending.length === 0) return value
+  return { ...value, pendingSubmissions: [] }
+}
+
+/**
+ * Wrap the native `inbox` projection face so pending human input is hidden
+ * only while this plugin's interruption continuation is the active action.
+ * Native continuation always wins, and a cleared interruption restores the
+ * real inbox unchanged.
+ */
+function createMaskedInboxFace(
+  nativeInboxFace: ObservableFace,
+  nativeContinuationFace: ObservableFace,
+  interruptedFace: ObservableFace,
+  isDisposed: () => boolean,
+  listeners: Set<() => void>,
+): ObservableFace {
+  let hasCache = false
+  let cachedSource: unknown
+  let cachedMasked = false
+  let cachedResult: unknown
+  return {
+    getSnapshot: () => {
+      const source = nativeInboxFace.getSnapshot()
+      const masked = !isDisposed()
+        && !isPresentContinuation(nativeContinuationFace.getSnapshot())
+        && interruptedEndingSeq(interruptedFace.getSnapshot()) !== null
+      if (hasCache && cachedSource === source && cachedMasked === masked) return cachedResult
+      hasCache = true
+      cachedSource = source
+      cachedMasked = masked
+      cachedResult = masked ? maskPendingInboxSnapshot(source) : source
+      return cachedResult
+    },
+    subscribe: (listener) => {
+      listeners.add(listener)
+      const stopInbox = nativeInboxFace.subscribe(listener)
+      const stopNative = nativeContinuationFace.subscribe(listener)
+      const stopInterrupted = interruptedFace.subscribe(listener)
+      let active = true
+      return () => {
+        if (!active) return
+        active = false
+        listeners.delete(listener)
+        stopInbox()
+        stopNative()
+        stopInterrupted()
+      }
+    },
+  }
 }
 
 /**
@@ -228,10 +332,13 @@ function isObservableFace(value: unknown): value is ObservableFace {
 /**
  * Locally wrap one retained DSH Session:
  *  - replace `projections.faceOf('conversationContinuation')` with a stable
- *    merged face; and
+ *    merged face;
+ *  - mask pending inbox and accepted steering rows while that face offers the
+ *    plugin continuation, so the native composer shows its Continue action;
  *  - replace the instance `remote` with a forwarding proxy whose
  *    `session.prompt` routes only empty queue prompts for the plugin
- *    interruption to `continueInterrupted`.
+ *    interruption to `continueInterrupted`; and
+ *  - restore every patch when the hook is disposed.
  * @param options - session, RPC caller, and freshness check.
  * @returns the live hook, or undefined when the session lacks the DSH shape.
  */
@@ -250,6 +357,7 @@ export function installInterruptedContinuationHook(
   const nativeFace = originalFaceOf.call(projections, 'conversationContinuation')
   const interruptedFace = originalFaceOf.call(projections, 'dshIconInterruptedContinuation')
   if (!isObservableFace(nativeFace) || !isObservableFace(interruptedFace)) return undefined
+  const nativeInboxFace = originalFaceOf.call(projections, 'inbox')
 
   const createRequestId = options.createRequestId ?? createContinuationRequestId
   let disposed = false
@@ -260,6 +368,32 @@ export function installInterruptedContinuationHook(
   } | undefined
   const faceListeners = new Set<() => void>()
   const mergedFace = createMergedFace(nativeFace, interruptedFace, () => disposed, faceListeners)
+  const maskedInboxFace = isObservableFace(nativeInboxFace)
+    ? createMaskedInboxFace(nativeInboxFace, nativeFace, interruptedFace, () => disposed, faceListeners)
+    : undefined
+  const originalGetSnapshot = typeof (session as { getSnapshot?: unknown }).getSnapshot === 'function'
+    ? (session as { getSnapshot: () => unknown }).getSnapshot
+    : undefined
+  let hasSnapshotCache = false
+  let cachedSnapshotSource: unknown
+  let cachedSnapshotMasked = false
+  let cachedSnapshotResult: unknown
+  const maskedGetSnapshot = originalGetSnapshot === undefined
+    ? undefined
+    : (): unknown => {
+        const source = originalGetSnapshot.call(session)
+        const masked = !disposed
+          && !isPresentContinuation(nativeFace.getSnapshot())
+          && interruptedEndingSeq(interruptedFace.getSnapshot()) !== null
+        if (hasSnapshotCache && cachedSnapshotSource === source && cachedSnapshotMasked === masked) {
+          return cachedSnapshotResult
+        }
+        hasSnapshotCache = true
+        cachedSnapshotSource = source
+        cachedSnapshotMasked = masked
+        cachedSnapshotResult = masked ? maskPendingSubmissionsSnapshot(source) : source
+        return cachedSnapshotResult
+      }
   const delegatePrompt = (payload: unknown, signal?: AbortSignal): Promise<unknown> =>
     (originalSessionRemote as { prompt(payload: unknown, signal?: AbortSignal): Promise<unknown> })
       .prompt(payload, signal)
@@ -355,9 +489,11 @@ export function installInterruptedContinuationHook(
   const ownFaceOf = Object.getOwnPropertyDescriptor(projections, 'faceOf')
   const wrappedFaceOf = function (key: string): ObservableFace {
     if (key === 'conversationContinuation') return mergedFace
+    if (key === 'inbox' && maskedInboxFace !== undefined) return maskedInboxFace
     return originalFaceOf.call(projections, key)
   }
   const ownRemote = Object.getOwnPropertyDescriptor(session, 'remote')
+  const ownGetSnapshot = Object.getOwnPropertyDescriptor(session, 'getSnapshot')
 
   try {
     Object.defineProperty(projections, 'faceOf', {
@@ -372,12 +508,24 @@ export function installInterruptedContinuationHook(
       writable: true,
       value: wrappedRemote,
     })
+    if (maskedGetSnapshot !== undefined) {
+      Object.defineProperty(session, 'getSnapshot', {
+        configurable: true,
+        enumerable: ownGetSnapshot?.enumerable ?? false,
+        writable: true,
+        value: maskedGetSnapshot,
+      })
+    }
   } catch {
     // A frozen/foreign session keeps its original faces and remains untouched.
     if (ownFaceOf !== undefined) Object.defineProperty(projections, 'faceOf', ownFaceOf)
     else delete (projections as { faceOf?: unknown }).faceOf
     if (ownRemote !== undefined) Object.defineProperty(session, 'remote', ownRemote)
     else delete (session as { remote?: unknown }).remote
+    if (maskedGetSnapshot !== undefined) {
+      if (ownGetSnapshot !== undefined) Object.defineProperty(session, 'getSnapshot', ownGetSnapshot)
+      else delete (session as { getSnapshot?: unknown }).getSnapshot
+    }
     return undefined
   }
 
@@ -394,7 +542,12 @@ export function installInterruptedContinuationHook(
       if (ownRemote !== undefined) Object.defineProperty(session, 'remote', ownRemote)
       else delete (session as { remote?: unknown }).remote
     }
-    // Let mounted projection readers re-read the restored native face.
+    if (maskedGetSnapshot !== undefined
+      && (session as { getSnapshot?: unknown }).getSnapshot === maskedGetSnapshot) {
+      if (ownGetSnapshot !== undefined) Object.defineProperty(session, 'getSnapshot', ownGetSnapshot)
+      else delete (session as { getSnapshot?: unknown }).getSnapshot
+    }
+    // Let mounted projection readers re-read the restored native faces.
     for (const listener of [...faceListeners]) {
       try { listener() } catch {}
     }

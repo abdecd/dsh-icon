@@ -56,11 +56,13 @@ function createFakeSession({ sessionId = 'session-1', initial = {} } = {}) {
       },
     },
   }
+  let snapshotCache
   const session = {
     sessionId,
     projections,
     remote,
     promptError: null,
+    pendingSubmissions: [],
     async prompt(content, mode, signal, requestId) {
       this.promptError = null
       const result = await this.remote.session.prompt({
@@ -73,7 +75,16 @@ function createFakeSession({ sessionId = 'session-1', initial = {} } = {}) {
       return result
     },
     getSnapshot() {
-      return { sessionId, promptError: this.promptError }
+      if (snapshotCache === undefined
+        || snapshotCache.promptError !== this.promptError
+        || snapshotCache.pendingSubmissions !== this.pendingSubmissions) {
+        snapshotCache = {
+          sessionId,
+          promptError: this.promptError,
+          pendingSubmissions: this.pendingSubmissions,
+        }
+      }
+      return snapshotCache
     },
   }
   return {
@@ -167,6 +178,80 @@ test('merged conversationContinuation face is stable, plugin-backed, and native 
   // Unrelated projection keys are untouched.
   fixture.projections.set('title', 'hello')
   assert.equal(fixture.session.projections.faceOf('title').getSnapshot(), 'hello')
+  fixture.hook.dispose()
+})
+
+test('pending inbox rows and steering echoes are masked only while plugin continuation is offered', () => {
+  const pendingTurn = { id: 'pending-turn', role: 'user', content: [{ type: 'text', text: 'later' }], source: { kind: 'user' } }
+  const pendingSteer = { id: 'pending-steer', role: 'user', content: [{ type: 'text', text: '没反应' }], source: { kind: 'user' } }
+  const injected = { id: 'ctx', role: 'user', content: [{ type: 'text', text: 'ctx' }], source: { kind: 'runtime-context' } }
+  const nativeInbox = { 'next-turn': [pendingTurn], 'next-step': [injected, pendingSteer] }
+  const fixture = install({
+    initial: {
+      conversationContinuation: null,
+      dshIconInterruptedContinuation: 42,
+      inbox: nativeInbox,
+    },
+  })
+  fixture.session.pendingSubmissions = [
+    { requestId: 'req-steer', placement: 'steering', text: '没反应' },
+  ]
+
+  const inbox = fixture.session.projections.faceOf('inbox')
+  assert.equal(inbox, fixture.session.projections.faceOf('inbox'), 'masked inbox face identity stays stable')
+  assert.deepEqual(inbox.getSnapshot(), { 'next-turn': [], 'next-step': [injected] })
+  assert.equal(inbox.getSnapshot(), inbox.getSnapshot(), 'masked snapshot identity stays stable')
+  assert.deepEqual(fixture.session.getSnapshot().pendingSubmissions, [])
+  assert.equal(fixture.session.getSnapshot(), fixture.session.getSnapshot(), 'masked Session snapshot identity stays stable')
+
+  // The native projection gains priority: DSH's own retry rules apply again.
+  fixture.projections.set('conversationContinuation', 7)
+  assert.equal(inbox.getSnapshot(), nativeInbox)
+  assert.deepEqual(fixture.session.getSnapshot().pendingSubmissions, [
+    { requestId: 'req-steer', placement: 'steering', text: '没反应' },
+  ])
+
+  // Back to the plugin continuation: masking resumes with the same identity contract.
+  fixture.projections.set('conversationContinuation', null)
+  assert.deepEqual(inbox.getSnapshot(), { 'next-turn': [], 'next-step': [injected] })
+  assert.deepEqual(fixture.session.getSnapshot().pendingSubmissions, [])
+
+  // A completed/live turn clears the interruption: the real inbox and echoes return.
+  const seen = []
+  const stopInbox = inbox.subscribe(() => { seen.push(inbox.getSnapshot()) })
+  fixture.projections.set('dshIconInterruptedContinuation', null)
+  assert.equal(inbox.getSnapshot(), nativeInbox)
+  assert.deepEqual(fixture.session.getSnapshot().pendingSubmissions, [
+    { requestId: 'req-steer', placement: 'steering', text: '没反应' },
+  ])
+  assert.ok(seen.some(value => value === nativeInbox), 'inbox readers are notified when the mask clears')
+  stopInbox()
+
+  // Disposing the plugin restores both patched views.
+  fixture.projections.set('dshIconInterruptedContinuation', 42)
+  assert.deepEqual(inbox.getSnapshot(), { 'next-turn': [], 'next-step': [injected] })
+  fixture.hook.dispose()
+  assert.equal(inbox.getSnapshot(), nativeInbox)
+  assert.deepEqual(fixture.session.getSnapshot().pendingSubmissions, [
+    { requestId: 'req-steer', placement: 'steering', text: '没反应' },
+  ])
+})
+
+test('pending inbox input does not block the custom empty continuation route', async () => {
+  const pendingSteer = { id: 'pending-steer', role: 'user', content: [{ type: 'text', text: '没反应' }], source: { kind: 'user' } }
+  const fixture = install({
+    initial: {
+      conversationContinuation: null,
+      dshIconInterruptedContinuation: 42,
+      inbox: { 'next-turn': [], 'next-step': [pendingSteer] },
+    },
+  })
+  fixture.session.pendingSubmissions = [{ requestId: 'req-steer', placement: 'steering', text: '没反应' }]
+
+  const result = await fixture.session.prompt([], 'queue', undefined, 'req-continue')
+  assert.deepEqual(result, { ok: true, value: { accepted: true } })
+  assert.deepEqual(fixture.calls, [{ sessionId: 'session-1', requestId: 'req-continue', endingSeq: 42 }])
+  assert.equal(fixture.nativePrompts.length, 0)
   fixture.hook.dispose()
 })
 

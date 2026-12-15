@@ -870,10 +870,13 @@ window.__ModuleLoader__.load({
 		*  - merges `dshIconInterruptedContinuation` into the
 		*    `conversationContinuation` face while native continuation is absent, so
 		*    the native InputBar button changes from disabled Send to Continue;
+		*  - hides pending inbox input and accepted steering echoes from the native
+		*    composer while that continuation is offered, because DSH assumes pending
+		*    input owns the next turn and otherwise suppresses its Continue action;
 		*  - wraps the instance remote `session.prompt` entry so only an empty queue
 		*    prompt for an active plugin interruption reaches `/dsh-icon`
 		*    `continueInterrupted`; everything else delegates natively; and
-		*  - restores both patches when the binding ends or the plugin unloads.
+		*  - restores every patch when the binding ends or the plugin unloads.
 		*
 		* Native `conversationContinuation` always takes precedence, normal
 		* submissions never enter the wrapper, and no DOM is read or modified.
@@ -903,6 +906,94 @@ window.__ModuleLoader__.load({
 				return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 			}
 			return `dsh-icon-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+		}
+		/**
+		* Whether one inbox row is pending human steering that blocks DSH's native
+		* Continue action.
+		*/
+		function isPendingHumanInboxRow(value) {
+			return isObject(value) && isObject(value.source) && value.source.kind === "user";
+		}
+		/**
+		* Hide pending human inbox rows from the native composer while a plugin
+		* continuation is offered. DSH's InputBar and retry entry both refuse to act
+		* while `next-step` holds a human steer or `next-turn` is non-empty, leaving a
+		* preserved steering message stranded after a manual stop. Non-blocking rows
+		* (for example runtime context) keep their wire shape and order.
+		* @param value - current `inbox` projection wire snapshot.
+		* @returns the same snapshot when nothing blocks continuation, otherwise a
+		* masked copy with an empty next-turn queue and no human next-step rows.
+		*/
+		function maskPendingInboxSnapshot(value) {
+			if (!isObject(value)) return value;
+			const nextTurn = Array.isArray(value["next-turn"]) ? value["next-turn"] : void 0;
+			const nextStep = Array.isArray(value["next-step"]) ? value["next-step"] : void 0;
+			if (nextTurn === void 0 && nextStep === void 0) return value;
+			const hasQueuedTurn = nextTurn !== void 0 && nextTurn.length > 0;
+			const visibleNextStep = nextStep === void 0 ? void 0 : nextStep.filter((row) => !isPendingHumanInboxRow(row));
+			const removedPendingSteer = nextStep !== void 0 && visibleNextStep !== void 0 && visibleNextStep.length !== nextStep.length;
+			if (!hasQueuedTurn && !removedPendingSteer) return value;
+			return {
+				...value,
+				...nextTurn === void 0 ? {} : { "next-turn": [] },
+				...visibleNextStep === void 0 ? {} : { "next-step": visibleNextStep }
+			};
+		}
+		/**
+		* Hide accepted local steering echoes from the Session snapshot while a plugin
+		* continuation is offered. DSH keeps these echoes until the queued message is
+		* admitted; with the host turn aborted and the message still pending, the
+		* native composer would otherwise keep Continue suppressed.
+		* @param value - current Session snapshot.
+		* @returns a snapshot with an empty `pendingSubmissions` list when needed.
+		*/
+		function maskPendingSubmissionsSnapshot(value) {
+			if (!isObject(value)) return value;
+			const pending = value.pendingSubmissions;
+			if (!Array.isArray(pending) || pending.length === 0) return value;
+			return {
+				...value,
+				pendingSubmissions: []
+			};
+		}
+		/**
+		* Wrap the native `inbox` projection face so pending human input is hidden
+		* only while this plugin's interruption continuation is the active action.
+		* Native continuation always wins, and a cleared interruption restores the
+		* real inbox unchanged.
+		*/
+		function createMaskedInboxFace(nativeInboxFace, nativeContinuationFace, interruptedFace, isDisposed, listeners) {
+			let hasCache = false;
+			let cachedSource;
+			let cachedMasked = false;
+			let cachedResult;
+			return {
+				getSnapshot: () => {
+					const source = nativeInboxFace.getSnapshot();
+					const masked = !isDisposed() && !isPresentContinuation(nativeContinuationFace.getSnapshot()) && interruptedEndingSeq(interruptedFace.getSnapshot()) !== null;
+					if (hasCache && cachedSource === source && cachedMasked === masked) return cachedResult;
+					hasCache = true;
+					cachedSource = source;
+					cachedMasked = masked;
+					cachedResult = masked ? maskPendingInboxSnapshot(source) : source;
+					return cachedResult;
+				},
+				subscribe: (listener) => {
+					listeners.add(listener);
+					const stopInbox = nativeInboxFace.subscribe(listener);
+					const stopNative = nativeContinuationFace.subscribe(listener);
+					const stopInterrupted = interruptedFace.subscribe(listener);
+					let active = true;
+					return () => {
+						if (!active) return;
+						active = false;
+						listeners.delete(listener);
+						stopInbox();
+						stopNative();
+						stopInterrupted();
+					};
+				}
+			};
 		}
 		/**
 		* Match the native `Session.prompt` remote payload that represents an empty
@@ -985,10 +1076,13 @@ window.__ModuleLoader__.load({
 		/**
 		* Locally wrap one retained DSH Session:
 		*  - replace `projections.faceOf('conversationContinuation')` with a stable
-		*    merged face; and
+		*    merged face;
+		*  - mask pending inbox and accepted steering rows while that face offers the
+		*    plugin continuation, so the native composer shows its Continue action;
 		*  - replace the instance `remote` with a forwarding proxy whose
 		*    `session.prompt` routes only empty queue prompts for the plugin
-		*    interruption to `continueInterrupted`.
+		*    interruption to `continueInterrupted`; and
+		*  - restore every patch when the hook is disposed.
 		* @param options - session, RPC caller, and freshness check.
 		* @returns the live hook, or undefined when the session lacks the DSH shape.
 		*/
@@ -1004,11 +1098,28 @@ window.__ModuleLoader__.load({
 			const nativeFace = originalFaceOf.call(projections, "conversationContinuation");
 			const interruptedFace = originalFaceOf.call(projections, "dshIconInterruptedContinuation");
 			if (!isObservableFace(nativeFace) || !isObservableFace(interruptedFace)) return void 0;
+			const nativeInboxFace = originalFaceOf.call(projections, "inbox");
 			const createRequestId = options.createRequestId ?? createContinuationRequestId;
 			let disposed = false;
 			let activeAttempt;
 			const faceListeners = /* @__PURE__ */ new Set();
 			const mergedFace = createMergedFace(nativeFace, interruptedFace, () => disposed, faceListeners);
+			const maskedInboxFace = isObservableFace(nativeInboxFace) ? createMaskedInboxFace(nativeInboxFace, nativeFace, interruptedFace, () => disposed, faceListeners) : void 0;
+			const originalGetSnapshot = typeof session.getSnapshot === "function" ? session.getSnapshot : void 0;
+			let hasSnapshotCache = false;
+			let cachedSnapshotSource;
+			let cachedSnapshotMasked = false;
+			let cachedSnapshotResult;
+			const maskedGetSnapshot = originalGetSnapshot === void 0 ? void 0 : () => {
+				const source = originalGetSnapshot.call(session);
+				const masked = !disposed && !isPresentContinuation(nativeFace.getSnapshot()) && interruptedEndingSeq(interruptedFace.getSnapshot()) !== null;
+				if (hasSnapshotCache && cachedSnapshotSource === source && cachedSnapshotMasked === masked) return cachedSnapshotResult;
+				hasSnapshotCache = true;
+				cachedSnapshotSource = source;
+				cachedSnapshotMasked = masked;
+				cachedSnapshotResult = masked ? maskPendingSubmissionsSnapshot(source) : source;
+				return cachedSnapshotResult;
+			};
 			const delegatePrompt = (payload, signal) => originalSessionRemote.prompt(payload, signal);
 			const wrappedPrompt = async (payload, signal) => {
 				if (!isEmptyQueuePromptForSession(payload, sessionId)) return delegatePrompt(payload, signal);
@@ -1068,9 +1179,11 @@ window.__ModuleLoader__.load({
 			const ownFaceOf = Object.getOwnPropertyDescriptor(projections, "faceOf");
 			const wrappedFaceOf = function(key) {
 				if (key === "conversationContinuation") return mergedFace;
+				if (key === "inbox" && maskedInboxFace !== void 0) return maskedInboxFace;
 				return originalFaceOf.call(projections, key);
 			};
 			const ownRemote = Object.getOwnPropertyDescriptor(session, "remote");
+			const ownGetSnapshot = Object.getOwnPropertyDescriptor(session, "getSnapshot");
 			try {
 				Object.defineProperty(projections, "faceOf", {
 					configurable: true,
@@ -1084,11 +1197,21 @@ window.__ModuleLoader__.load({
 					writable: true,
 					value: wrappedRemote
 				});
+				if (maskedGetSnapshot !== void 0) Object.defineProperty(session, "getSnapshot", {
+					configurable: true,
+					enumerable: ownGetSnapshot?.enumerable ?? false,
+					writable: true,
+					value: maskedGetSnapshot
+				});
 			} catch {
 				if (ownFaceOf !== void 0) Object.defineProperty(projections, "faceOf", ownFaceOf);
 				else delete projections.faceOf;
 				if (ownRemote !== void 0) Object.defineProperty(session, "remote", ownRemote);
 				else delete session.remote;
+				if (maskedGetSnapshot !== void 0) {
+					if (ownGetSnapshot !== void 0) Object.defineProperty(session, "getSnapshot", ownGetSnapshot);
+					else delete session.getSnapshot;
+				}
 				return;
 			}
 			const dispose = () => {
@@ -1103,6 +1226,10 @@ window.__ModuleLoader__.load({
 				if (session.remote === wrappedRemote) {
 					if (ownRemote !== void 0) Object.defineProperty(session, "remote", ownRemote);
 					else delete session.remote;
+				}
+				if (maskedGetSnapshot !== void 0 && session.getSnapshot === maskedGetSnapshot) {
+					if (ownGetSnapshot !== void 0) Object.defineProperty(session, "getSnapshot", ownGetSnapshot);
+					else delete session.getSnapshot;
 				}
 				for (const listener of [...faceListeners]) try {
 					listener();

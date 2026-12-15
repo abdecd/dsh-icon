@@ -94,9 +94,11 @@ class FakeAgent {
     this.busy = busy
     this.inbox = { nextTurn: [], nextStep: [] }
     this.followups = []
+    this.steers = []
     this.maintenanceCalls = 0
     this.maintenanceActive = false
     this.followupsOutsideMaintenance = 0
+    this.steersOutsideMaintenance = 0
   }
 
   runMaintenance(job) {
@@ -118,6 +120,13 @@ class FakeAgent {
     this.followups.push(message)
     this.inbox.nextTurn.push(message)
     this.session.append(inboxSpliced(this.session.seq, [message]))
+  }
+
+  steer(message) {
+    if (!this.maintenanceActive) this.steersOutsideMaintenance += 1
+    this.steers.push(message)
+    this.inbox.nextStep.push(message)
+    this.session.append(inboxSpliced(this.session.seq, [message], 'next-step'))
   }
 
   /** Simulate the driver claiming the pending retry and opening its turn. */
@@ -459,7 +468,7 @@ test('continueInterrupted returns accepted:false for missing, subagent, detached
   }
 })
 
-test('continueInterrupted rejects stale ending, non-interrupted settlements, running Agents, and pending input', async () => {
+test('continueInterrupted rejects stale ending, non-interrupted settlements, and running Agents', async () => {
   // Stale endingSeq.
   {
     const agent = continuableAgent()
@@ -498,41 +507,89 @@ test('continueInterrupted rejects stale ending, non-interrupted settlements, run
     assert.equal(agent.followups.length, 0)
   }
 
-  // Pending next-turn work blocks continuation.
+  // Non-human injected context stays eligible and keeps the native follow-up path.
   {
-    const agent = continuableAgent('session-pending')
-    agent.inbox.nextTurn.push({ id: 'pending', role: 'user', content: TEXT, source: { kind: 'user' } })
-    const host = createHost({ agents: [agent] })
-    const handler = createHandler(host)
-    assert.deepEqual(
-      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-pending' }), signal(), OWNER),
-      { ok: true, value: { accepted: false } },
-    )
-    assert.equal(agent.followups.length, 0)
-  }
-
-  // Pending human steering blocks continuation, but injected context does not.
-  {
-    const agent = continuableAgent('session-steer')
-    agent.inbox.nextStep.push({ id: 'steer', role: 'user', content: TEXT, source: { kind: 'user' } })
-    const host = createHost({ agents: [agent] })
-    const handler = createHandler(host)
-    assert.deepEqual(
-      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-steer' }), signal(), OWNER),
-      { ok: true, value: { accepted: false } },
-    )
-    agent.inbox.nextStep.length = 0
+    const agent = continuableAgent('session-context')
     agent.inbox.nextStep.push({
       id: 'context',
       role: 'user',
       content: [{ type: 'text', text: 'injected' }],
       source: { kind: 'runtime-context' },
     })
+    const host = createHost({ agents: [agent] })
+    const handler = createHandler(host)
     assert.deepEqual(
-      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-steer' }), signal(), OWNER),
+      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-context' }), signal(), OWNER),
       { ok: true, value: { accepted: true } },
     )
     assert.equal(agent.followups.length, 1)
+    assert.equal(agent.steers.length, 0)
+  }
+})
+
+test('continueInterrupted wakes preserved pending input instead of rejecting it', async () => {
+  // Preserved next-turn work: steer the empty retry so the pending queue runs
+  // in the same claimed batch rather than queuing an extra empty turn.
+  {
+    const agent = continuableAgent('session-pending-turn')
+    const pending = { id: 'pending', role: 'user', content: TEXT, source: { kind: 'user', rpcId: 'old-prompt' } }
+    agent.inbox.nextTurn.push(pending)
+    const host = createHost({ agents: [agent] })
+    const handler = createHandler(host)
+    assert.deepEqual(
+      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-pending-turn' }), signal(), OWNER),
+      { ok: true, value: { accepted: true } },
+    )
+    assert.equal(agent.followups.length, 0)
+    assert.equal(agent.steers.length, 1)
+    assert.equal(agent.steersOutsideMaintenance, 0, 'steer must happen inside runMaintenance')
+    assert.equal(agent.steers[0].role, 'user')
+    assert.deepEqual(agent.steers[0].content, [])
+    assert.deepEqual(agent.steers[0].source, { kind: 'retry', rpcId: 'request-1' })
+    assert.deepEqual(agent.inbox.nextTurn, [pending], 'pending next-turn work is preserved')
+    assert.equal(agent.inbox.nextStep.length, 1, 'the retry trigger joins the pending batch')
+  }
+
+  // Preserved human steering: the retry trigger steers behind it and both are
+  // claimed by the next turn; no second follow-up turn is queued.
+  {
+    const agent = continuableAgent('session-pending-steer')
+    const pending = { id: 'steer', role: 'user', content: TEXT, source: { kind: 'user', rpcId: 'old-steer' } }
+    agent.inbox.nextStep.push(pending)
+    const host = createHost({ agents: [agent] })
+    const handler = createHandler(host)
+    assert.deepEqual(
+      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-pending-steer' }), signal(), OWNER),
+      { ok: true, value: { accepted: true } },
+    )
+    assert.equal(agent.followups.length, 0)
+    assert.equal(agent.steers.length, 1)
+    assert.equal(agent.inbox.nextStep[0], pending, 'pending steering keeps its lead position')
+    assert.deepEqual(agent.inbox.nextStep[1].source, { kind: 'retry', rpcId: 'request-1' })
+
+    // A replay with the same requestId is idempotent while the retry is pending.
+    assert.deepEqual(
+      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-pending-steer' }), signal(), OWNER),
+      { ok: true, value: { accepted: true } },
+    )
+    assert.equal(agent.steers.length, 1)
+  }
+
+  // A different requestId cannot race a still-pending continuation token.
+  {
+    const agent = continuableAgent('session-pending-race')
+    agent.inbox.nextStep.push({ id: 'steer', role: 'user', content: TEXT, source: { kind: 'user' } })
+    const host = createHost({ agents: [agent] })
+    const handler = createHandler(host)
+    assert.deepEqual(
+      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-pending-race', requestId: 'first' }), signal(), OWNER),
+      { ok: true, value: { accepted: true } },
+    )
+    assert.deepEqual(
+      await handler(CONTINUATION_METHOD, request({ sessionId: 'session-pending-race', requestId: 'second' }), signal(), OWNER),
+      { ok: true, value: { accepted: false } },
+    )
+    assert.equal(agent.steers.length, 1)
   }
 })
 

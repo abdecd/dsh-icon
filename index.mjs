@@ -143,18 +143,28 @@ function createContinuationHandler(deps) {
 	function hasPendingInput(agent) {
 		return agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.some((message) => message.source.kind === "user" || message.source.kind === "retry");
 	}
+	/** Whether another in-flight continuation already owns a pending retry slot. */
+	function hasCompetingContinuation(agent, requestId) {
+		for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+			const receipt = receiptOfMessage(message);
+			if (receipt?.kind === "retry" && receipt.rpcId !== requestId) return true;
+		}
+		return false;
+	}
 	function acceptWhileIdle(agent, request, principal) {
 		if (!isEligibleLiveAgent(agent, request.sessionId)) return false;
 		const receipt = receiptKindOf(agent, request.requestId);
 		if (receipt === "retry") return true;
 		if (receipt === "other") return false;
-		if (hasPendingInput(agent)) return false;
 		const state = projection.stateOf(agent.session);
 		if (!state.admitted || state.ending === null || state.ending !== request.endingSeq) return false;
-		agent.followup(deps.createUserMessage({
+		if (hasCompetingContinuation(agent, request.requestId)) return false;
+		const retry = deps.createUserMessage({
 			content: [],
 			source: buildRetrySource(request.requestId, principal)
-		}));
+		});
+		if (hasPendingInput(agent)) agent.steer(retry);
+		else agent.followup(retry);
 		return true;
 	}
 	async function continueInterrupted(request, principal, signal) {
